@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useState, useRef, useMemo, useCallback } from 'react';
 import { PencilPage, SearchIcon } from '../../../Components/icons';
 import { FloatingMenu } from './components/FloatingMenu';
 import { useDailyJournalNotes } from '../../../Services/Journal/hooks';
@@ -10,21 +10,39 @@ import { EditNoteModal } from './modals/EditNoteModal';
 import { ProjectModal } from './modals/ProjectModal';
 import { migrateNote } from '../../../Services/Journal/api';
 import { DynamicFloatingMenu } from './components/DynamicFloatingMenu';
+import { toast } from 'react-toastify';
+
+// Constants
+const FLOATING_MENU_OFFSET_Y = -165;
+const DEFAULT_CONTEXT_STREAM = '0';
+const DEBOUNCE_DELAY = 500;
 
 function debounce(func, delay) {
   let timeoutId;
 
-  return function () {
-    const context = this;
-    const args = arguments;
-
+  return function (...args) {
     clearTimeout(timeoutId);
 
     timeoutId = setTimeout(() => {
-      func.apply(context, args);
+      func(...args);
     }, delay);
   };
 }
+
+// Helper function to build a new note object
+const buildNewNote = ({ selectedDate, selectedUserId, selectedProject, extraFields = {} }) => {
+  const newNote = {
+    date_created: selectedDate ?? todayDate,
+    user_id: selectedUserId,
+    ...extraFields,
+  };
+
+  if (selectedProject) {
+    newNote.project_stream = selectedProject;
+  }
+
+  return newNote;
+};
 
 export const InputArea = ({ value, handleInput, note, index, ...props }) => {
   const [localValue, setLocalValue] = useState('');
@@ -52,7 +70,7 @@ const NoteWithAnnotations = () => {
   const [showPrimaryFloatingMenu, setShowPrimaryFloatingMenu] = useState(false);
   const [showSecondaryFloatingMenu, setShowSecondaryFloatingMenu] = useState(false);
   const [showProjectModal, setShowProjectModal] = useState(false);
-  const newNoteRef = React.createRef(null);
+  const newNoteRef = useRef(null);
 
   const [floatingMenuPosition, setFloatingMenuPosition] = useState({
     x: 0,
@@ -70,8 +88,12 @@ const NoteWithAnnotations = () => {
   const [showModal, setshowModal] = useState(false);
   const qClient = useQueryClient();
 
-  const filteredNotesByProjectStream = notes?.filter(
-    (note) => note.project_stream === selectedProject && note.user_id === selectedUserId
+  // Optimized filter with useMemo
+  const filteredNotesByProjectStream = useMemo(
+    () => notes?.filter(
+      (note) => note.project_stream === selectedProject && note.user_id === selectedUserId
+    ) || [],
+    [notes, selectedProject, selectedUserId]
   );
 
   useLayoutEffect(() => {
@@ -83,31 +105,45 @@ const NoteWithAnnotations = () => {
     return () => {};
   }, [filteredNotesByProjectStream]);
 
-  const invalidateQueries = () => {
+  const invalidateQueries = useCallback(() => {
     qClient.invalidateQueries({
       queryKey: ['journals'],
     });
     qClient.invalidateQueries({
       queryKey: ['journals', selectedDate],
     });
-  };
+  }, [qClient, selectedDate]);
 
   const { mutate: createNote } = useMutation({
     mutationFn: createJournal,
-    onSettled: () => {
+    onSuccess: () => {
       invalidateQueries();
     },
+    onError: (error) => {
+      console.error('Error creating note:', error);
+      toast.error('Error al crear la nota. Por favor, intenta de nuevo.');
+    },
   });
+
   const { mutate: editNote } = useMutation({
     mutationFn: editJournal,
-    onSettled: () => {
+    onSuccess: () => {
       invalidateQueries();
     },
+    onError: (error) => {
+      console.error('Error editing note:', error);
+      toast.error('Error al editar la nota. Por favor, intenta de nuevo.');
+    },
   });
+
   const { mutate: migrate } = useMutation({
     mutationFn: migrateNote,
-    onSettled: () => {
+    onSuccess: () => {
       invalidateQueries();
+    },
+    onError: (error) => {
+      console.error('Error migrating note:', error);
+      toast.error('Error al migrar la nota. Por favor, intenta de nuevo.');
     },
   });
 
@@ -115,7 +151,7 @@ const NoteWithAnnotations = () => {
     setcurrentNote(note);
     const buttonPosition = event.target.getBoundingClientRect();
     setShowSecondaryFloatingMenu(false);
-    setFloatingMenuPosition({ x: buttonPosition.x, y: buttonPosition.y - 165 });
+    setFloatingMenuPosition({ x: buttonPosition.x, y: buttonPosition.y + FLOATING_MENU_OFFSET_Y });
     setShowPrimaryFloatingMenu(true);
   };
 
@@ -123,7 +159,7 @@ const NoteWithAnnotations = () => {
     setcurrentNote(note);
     const buttonPosition = event.target.getBoundingClientRect();
     setShowPrimaryFloatingMenu(false);
-    setFloatingMenuPosition({ x: buttonPosition.x, y: buttonPosition.y - 165 });
+    setFloatingMenuPosition({ x: buttonPosition.x, y: buttonPosition.y + FLOATING_MENU_OFFSET_Y });
     setShowSecondaryFloatingMenu(true);
   };
 
@@ -136,82 +172,88 @@ const NoteWithAnnotations = () => {
     });
   };
 
-  const handleInput = (e, note, index, value) => {
-    const newText = value;
+  // Create debounced edit function
+  const debouncedEdit = useMemo(
+    () => debounce((noteId, text) => {
+      editNote({
+        id: noteId,
+        text_stream: text,
+      });
+    }, DEBOUNCE_DELAY),
+    [editNote]
+  );
+
+  const handleInput = useCallback((e, note, index, value) => {
+    const newText = value?.trim();
+
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      // if (previousKeyPress === 'Enter') {
+
+      // Validate that the note has content
+      if (!newText || newText.length === 0) {
+        toast.warning('La nota no puede estar vacía');
+        return;
+      }
+
       if (!note.id) {
-        const newNote = {
-          date_created: selectedDate ?? todayDate,
-          user_id: selectedUserId,
-          text_stream: newText,
-        };
-        if (selectedProject) newNote.project_stream = selectedProject;
+        // Create new note
+        const newNote = buildNewNote({
+          selectedDate,
+          selectedUserId,
+          selectedProject,
+          extraFields: { text_stream: newText },
+        });
         createNote(newNote);
       } else {
-        debounce(
-          editNote({
-            // ...note,
-            id: note.id,
-            text_stream: newText,
-          }),
-          500
-        );
+        // Edit existing note
+        debouncedEdit(note.id, newText);
       }
+
+      // Focus next input
       const nextNoteIdx = index + 1;
       if (nextNoteIdx <= filteredNotesByProjectStream.length) {
-        newNoteRef.current = document.getElementById(`input-ref-${index + 1}`);
-        newNoteRef.current.focus();
+        const nextInput = document.getElementById(`input-ref-${nextNoteIdx}`);
+        if (nextInput) {
+          nextInput.focus();
+        }
       }
-      //   setPreviousKeyPress('');
-      // } else {
-      //   setPreviousKeyPress(e.key);
-      // }
     }
-  };
+  }, [selectedDate, selectedUserId, selectedProject, createNote, debouncedEdit, filteredNotesByProjectStream.length]);
 
-  const selectPrimaryIcon = (iconId, iconRef) => {
-    if (!currentNote.id) {
-      const newNote = {
-        date_created: selectedDate ?? todayDate,
-        user_id: selectedUserId,
-        bullet_stream: iconId,
-      };
-      if (selectedProject) newNote.project_stream = selectedProject;
+  // Generic function to update note with icon
+  const updateNoteWithIcon = useCallback((iconField, iconId, closeMenuCallback, iconRef = null) => {
+    if (!currentNote?.id) {
+      // Create new note with icon
+      const newNote = buildNewNote({
+        selectedDate,
+        selectedUserId,
+        selectedProject,
+        extraFields: { [iconField]: iconId ?? DEFAULT_CONTEXT_STREAM },
+      });
       createNote(newNote);
     } else {
+      // Edit existing note
       editNote({
-        // ...currentNote,
         id: currentNote.id,
-        bullet_stream: iconId,
+        [iconField]: iconId ?? DEFAULT_CONTEXT_STREAM,
       });
-    }
-    if (iconRef && iconRef.state === 'migrated' && currentNote) {
-      migrate({ noteId: currentNote.id });
-    }
-    setShowPrimaryFloatingMenu(false);
-  };
 
-  const selectSecondaryIcon = (iconId) => {
-    if (!currentNote.id) {
-      const newNote = {
-        date_created: selectedDate ?? todayDate,
-        project_stream: selectedProject,
-        user_id: selectedUserId,
-        context_stream: iconId ?? '0',
-      };
-      if (selectedProject) newNote.project_stream = selectedProject;
-      createNote(newNote);
-    } else {
-      editNote({
-        // ...currentNote,
-        id: currentNote.id,
-        context_stream: iconId ?? '0',
-      });
+      // Handle migration if needed
+      if (iconRef?.state === 'migrated' && iconField === 'bullet_stream') {
+        migrate({ noteId: currentNote.id });
+      }
     }
-    setShowSecondaryFloatingMenu(false);
-  };
+
+    closeMenuCallback();
+  }, [currentNote, selectedDate, selectedUserId, selectedProject, createNote, editNote, migrate]);
+
+  const selectPrimaryIcon = useCallback((iconId, iconRef) => {
+    updateNoteWithIcon('bullet_stream', iconId, () => setShowPrimaryFloatingMenu(false), iconRef);
+  }, [updateNoteWithIcon]);
+
+  const selectSecondaryIcon = useCallback((iconId) => {
+    updateNoteWithIcon('context_stream', iconId, () => setShowSecondaryFloatingMenu(false));
+  }, [updateNoteWithIcon]);
 
   return (
     <div className="flex flex-col w-full h-1/2 md:h-screen md:w-3/4 border-x">
